@@ -1,0 +1,98 @@
+# Changes to rustac, and where they are going
+
+The worker serves the API through [rustac](https://github.com/stac-utils/rustac)'s `stac-server`,
+using a fork, [`alukach/rustac`](https://github.com/alukach/rustac), until collection search is
+upstream. This file is the ledger: what we changed there, why, and what is left to propose. Work on
+the fork freely; add or update an entry here in the same change, so each row can become an upstream
+PR without re-deriving its reason.
+
+`crates/worker/Cargo.toml` depends on a fork branch; `Cargo.lock` pins the commit.
+
+## How the fork is kept
+
+- Each unit is one branch, stacked on the one before. Commits are conventional (`feat(api): ...`),
+  as upstream expects, so a branch can be opened as a PR unchanged.
+- Never commit a change that is only about this catalog to the fork. Catalog-specific code lives in
+  `crates/worker/src/backend.rs` here.
+- To send a unit upstream: open a PR from the same branch against `stac-utils/rustac:main`. A PR's
+  base repository can't be changed after it is opened, so PRs opened on the fork for review are
+  re-created upstream (same branch, same commits; review comments don't carry over). A stacked unit
+  is opened against `main` only after the unit below it merges, or with the lower commits noted in
+  the description.
+
+## Stack
+
+| # | Branch | Commit | Upstream |
+|---|--------|--------|----------|
+| 1 | `collection-search/types` | `4ffd294` | not opened |
+| 2 | `collection-search/server` (on 1) | `22e5f50` | not opened |
+| 3 | `collection-search/memory-backend` (on 2) | `33ca428` | not opened |
+
+### 1. `collection-search/types` (crate `stac`)
+
+What: `CollectionSearch` / `GetCollectionSearch` (bbox, datetime, `q`, filter, sortby, limit, extra
+fields such as `token`), the collection-search conformance URIs, `Conformance::collection_search()`
+and `collection_search_filter()`, and `number_matched`, `number_returned`, `next`, `prev` on
+`Collections`.
+
+Why: the collection-search extension has no types in rustac, so no server can offer it.
+`Collections` could not carry the totals or paging cursors a search returns.
+
+Decisions a reviewer may ask about:
+
+- A new struct rather than reusing `Items`: `Items` carries `fields` and `query`, which don't apply
+  to collections.
+- `CollectionSearch::valid` does not call `Bbox::is_valid`, which rejects `xmin > xmax`. The spec
+  allows that for a box crossing the antimeridian, and a worldwide catalog needs it. The same
+  limitation exists for `Items` (`// TODO handle antimeridian` in `bbox.rs`); fixing it there
+  changes item search, so it is its own PR (see *Not yet proposed*).
+- Conformance URIs are the ones `stac-api-validator` accepts against this catalog.
+
+### 2. `collection-search/server` (crate `stac-server`)
+
+What: default methods on `Backend` (`has_collection_search`, `has_collection_filter`,
+`collection_search`, `collection_queryables`), `Api::collection_search` (self/next/prev links),
+conformance and a landing-page link that appear only when the backend opts in, the axum
+`/collections` query handling and `/collection-queryables`, and `Error::BadRequest`,
+`Error::Backend`, `Error::Unsupported`.
+
+Why: a backend defined outside this crate (D1, here) needs a way to offer search without every
+existing backend changing; default methods keep pgstac and DuckDB untouched. `BadRequest` lets a
+bad filter be a 400 instead of a 500; `Backend` lets an external backend report a failure.
+
+Also: `Api::set_collection_links` adds an `items` link only if the backend has item search; it was
+unconditional, which dangles for a catalog with no items.
+
+### 3. `collection-search/memory-backend` (crate `stac-server`)
+
+What: `MemoryBackend` implements collection search (`q`, bbox including the antimeridian, datetime,
+CQL2 filter, sortby, token paging) with tests at backend, `Api` and route level.
+
+Why: gives the feature a reference implementation and makes 2 testable end to end. Without it, the
+tests for 2 can only show that nothing happens.
+
+## Not yet proposed
+
+- **`Bbox::is_valid` and the antimeridian.** Affects item search too; a separate PR with its own
+  tests.
+- **`Api::root` lists every collection as a child.** Costly for a catalog of thousands. Here
+  `D1Backend::collections()` returns an empty list to avoid it. Upstream fix: skip children when the
+  backend can search collections, or cap them.
+- **`Backend` requires `TransactionClient` and `StreamItemsClient`.** A read-only, search-only
+  backend implements both as stubs. Splitting `Backend` into read and write halves would remove that.
+- **Futures must be `Send`.** D1 handles are not; `D1Backend` wraps them in workers-rs
+  `SendWrapper`/`SendFuture`, which is sound on Workers (one thread per request). Worth a note in
+  upstream docs rather than a change.
+- **Typed documents on the hot path.** `Api` returns `Collection` structs, so every page is parsed
+  and re-serialised, where the previous worker spliced stored JSON. Local timing was 3–5 ms for 10
+  collections and ~12 ms for 100 (miniflare); not yet compared with the old path or measured on
+  remote D1.
+- **`/api.html`.** rustac's redoc page is private to the crate; here it redirects to the README.
+- **`/collection-queryables` naming.** Matches what `stac-api-validator` accepts today; check
+  against the extension text before proposing.
+
+## Evidence
+
+Against the fork's `collection-search/server`: `scripts/e2e.sh` (21 checks against jq over the raw
+catalog) passes, and `stac-api-validator` (core, collections) reports no errors. The wasm grew by
+0.26 MB raw, 90 KB gzipped.

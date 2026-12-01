@@ -15,10 +15,10 @@ serde_urlencoded = "0.7"
 futures-core = "0.3"
 percent-encoding.workspace = true
 
-# ponytail: local path until the rustac collection-search branches are pushed; then a git dep.
-# Branches `collection-search/types` -> `collection-search/server` in ~/github/stac-utils/rustac.
-stac = { path = "../../../../stac-utils/rustac/crates/core", features = ["async"] }
-stac-server = { path = "../../../../stac-utils/rustac/crates/server" }
+# ponytail: a branch of the rustac fork until collection search is upstream; Cargo.lock pins
+# the commit. Branch stack: collection-search/types -> /server -> /memory-backend.
+stac = { git = "https://github.com/alukach/rustac", branch = "collection-search/server", features = ["async"] }
+stac-server = { git = "https://github.com/alukach/rustac", branch = "collection-search/server" }
 
 # cql2 -> jsonschema -> ahash -> getrandom 0.3 needs its wasm backend; the matching
 # `--cfg getrandom_backend="wasm_js"` is in .cargo/config.toml.
