@@ -93,6 +93,8 @@ Put the `database_id` it prints into `crates/worker/wrangler.toml`, replacing th
 
 **3. Let GitHub load the data.** Add repository secrets `CLOUDFLARE_API_TOKEN` (an API token with *D1: Edit*) and `CLOUDFLARE_ACCOUNT_ID`, then run the **load index** workflow once (Actions → load index → Run workflow). After that it runs daily, applying migrations and replacing the index from the catalog's latest release. Until the secrets exist it skips itself with a notice instead of failing. The `ci` workflow runs `cargo fmt --check`, the tests, clippy and a wasm build on every push and pull request; `.githooks/pre-commit` runs the format and clippy checks locally (`npm install` enables it, or `git config core.hooksPath .githooks`).
 
+The `stac-server` version runs as a second worker, `catalog-search-rustac` (https://catalog-search-rustac.alukach.workers.dev), on the same D1 database. Deploy it with `npx wrangler deploy --name catalog-search-rustac` from `crates/worker`. It passes the 21 checks and the validator (2026-12-01).
+
 Run by hand against a real account (alukach, 2026-11-21): migrate, load, `wrangler deploy` and the 21 checks, which all pass against the deployed Worker. Not yet run: the Workers Builds connection (it needs a dashboard step; the Cloudflare GitHub app has to be authorised) and the scheduled `load index` workflow with real secrets.
 
 ## API
@@ -177,7 +179,7 @@ erDiagram
 
 - **D1 holds three indexes beside the document.** FTS5 for text; an R\*Tree for bbox; a keyword table, because neither SQLite nor D1's metadata filters can match inside an array.
 - **One R\*Tree row per bbox.** A collection can carry several, and `id` must be unique, so the owning collection rides in an auxiliary column (`+cid`). A box with west > east crosses the antimeridian and is stored as two.
-- **The stored document is parsed on each request.** `D1Backend` replaces `{{BASE}}` with the request origin and parses the document into a `stac::Collection`. `stac-server` then sets the links. The previous worker spliced the stored JSON and did not parse it. Local timing was 3–5 ms for 10 collections and about 12 ms for 100. Nobody has compared this with the old path or measured it on remote D1.
+- **The stored document is parsed on each request.** `D1Backend` replaces `{{BASE}}` with the request origin and parses the document into a `stac::Collection`. `stac-server` then sets the links. The previous worker spliced the stored JSON and did not parse it. Measured against the deployed old worker on the same D1, the difference was inside the network noise (100 collections: 0.25–0.27 s against 0.22–0.57 s from a laptop).
 - **`Api::root` does not list collections.** `D1Backend::collections()` returns an empty list, because a child link for each collection is too large for this catalog.
 - **Bindings, never splicing.** Every value in a filter is a bound parameter, in the order its `?` appears. D1 allows 100 per query, so a larger filter is refused with a 400 instead of failing in D1.
 - **`LIKE` is `GLOB`.** CQL2's `LIKE` is case-sensitive and SQLite's isn't.

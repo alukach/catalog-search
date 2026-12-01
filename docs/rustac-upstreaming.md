@@ -84,15 +84,18 @@ tests for 2 can only show that nothing happens.
   `SendWrapper`/`SendFuture`, which is sound on Workers (one thread per request). Worth a note in
   upstream docs rather than a change.
 - **Typed documents on the hot path.** `Api` returns `Collection` structs, so every page is parsed
-  and re-serialised, where the previous worker spliced stored JSON. Local timing was 3–5 ms for 10
-  collections and ~12 ms for 100 (miniflare); not yet compared with the old path or measured on
-  remote D1.
+  and re-serialised, where the previous worker spliced stored JSON. Measured from a laptop to the
+  deployed workers on the same D1 (3 requests each, 2026-12-01): 10 collections took 0.11–0.15 s
+  against 0.12–0.30 s for the old worker; 100 collections took 0.25–0.27 s against 0.22–0.57 s.
+  The difference is inside the network noise, so the parse is not a visible cost at this size. It is
+  not a server-side figure.
 - **`/api.html`.** rustac's redoc page is private to the crate; here it redirects to the README.
 - **`/collection-queryables` naming.** Matches what `stac-api-validator` accepts today; check
   against the extension text before proposing.
 
 ## Evidence
 
-Against the fork's `collection-search/server`: `scripts/e2e.sh` (21 checks against jq over the raw
-catalog) passes, and `stac-api-validator` (core, collections) reports no errors. The wasm grew by
+Against the fork's `collection-search/server`, locally and on the deployed prototype
+(https://catalog-search-rustac.alukach.workers.dev): `scripts/e2e.sh` (21 checks against jq over the
+raw catalog) passes, and `stac-api-validator` (core, collections) reports no errors. The wasm grew by
 0.26 MB raw, 90 KB gzipped.
