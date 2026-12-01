@@ -24,9 +24,31 @@ PR without re-deriving its reason.
 
 | # | Branch | Commit | Upstream |
 |---|--------|--------|----------|
-| 1 | `collection-search/types` | `4ffd294` | not opened |
-| 2 | `collection-search/server` (on 1) | `22e5f50` | not opened |
-| 3 | `collection-search/memory-backend` (on 2) | `33ca428` | not opened |
+| 1 | `collection-search/types` | `d5274d3` | not opened |
+| 2 | `collection-search/server` (on 1) | `a842234` | not opened |
+| 3 | `collection-search/memory-backend` (on 2) | `8f67c8e` | not opened |
+
+## Review of `collection-search/server` (2026-12-01)
+
+A code review of the first two units found seven points. The fork now holds the fixes, amended into
+the unit they belong to.
+
+| Point | Result |
+|---|---|
+| `conformsTo` lists the CQL2 URIs twice when a backend has both item filter and collection filter | Fixed in 1. `Conformance` adds a URI only if it is not listed. |
+| Two `queryables` links in the root document, the collection one first | Fixed in 2. The collection link needs search and filter support, and it follows the item link. |
+| A GET request can fail with a 500 after the query ran | Fixed in 2. The links are built first, and a failure is a 400. |
+| `sortby=`, `sortby=a,` and `limit=0` reach the backend | Fixed in 1. Empty sort segments are dropped. An empty field name and `limit=0` are errors (`Error::InvalidSearch`). |
+| The `valid()` doctest passes on a parse error | Fixed in 1. The doctest uses RFC 3339 timestamps. |
+| `Error::Unsupported` is a 500 | Fixed in 2. It is a 501. |
+| No test of the positive path in 2 | Not changed. The tests are in 3, which has the first backend that searches. Open 2 and 3 together. |
+
+Decisions kept as they were:
+
+- Date-only `datetime` values (`2020-01-01`) get a 400. `Items::valid` does the same, and the first
+  worker did too. STAC requires RFC 3339.
+- `COLLECTION_SEARCH_URIS` claims free-text and sort together with core. A backend that supports
+  only some of them needs separate flags. No backend needs that yet.
 
 ### 1. `collection-search/types` (crate `stac`)
 
