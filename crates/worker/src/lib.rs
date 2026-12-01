@@ -1,14 +1,14 @@
-//! HTTP in, D1 out. Everything that decides what to ask or how to answer lives in
-//! `catalog-core`; this only moves bytes between it and the runtime.
+//! HTTP in, D1 out. The STAC API itself (landing page, conformance, links, paging) is
+//! `stac-server`'s `Api`; `backend` answers its questions from D1 through `catalog-core`'s SQL.
+//! This only moves bytes between the runtime and them.
 
-use catalog_core::{
-    api,
-    cql::Bind,
-    search::{self, Params},
-    Problem,
-};
+mod backend;
+
+use backend::D1Backend;
+use catalog_core::{api as docs, Problem};
 use percent_encoding::percent_decode_str;
-use serde::Deserialize;
+use stac::api::{CollectionSearch, GetCollectionSearch};
+use stac_server::{Api, Backend};
 use worker::*;
 
 type Reply = std::result::Result<Response, Failure>;
@@ -30,14 +30,25 @@ impl From<Error> for Failure {
     }
 }
 
-#[derive(Deserialize)]
-struct DocRow {
-    doc: String,
+impl From<stac_server::Error> for Failure {
+    fn from(e: stac_server::Error) -> Self {
+        Self(match e {
+            stac_server::Error::BadRequest(detail) => Problem::bad(detail),
+            // `backend` already logged its cause and says nothing about it.
+            stac_server::Error::Backend(_) => Problem::internal(),
+            e => {
+                console_error!("{e}");
+                Problem::internal()
+            }
+        })
+    }
 }
 
-#[derive(Deserialize)]
-struct CountRow {
-    n: f64,
+impl From<serde_json::Error> for Failure {
+    fn from(e: serde_json::Error) -> Self {
+        console_error!("{e}");
+        Self(Problem::internal())
+    }
 }
 
 #[event(fetch)]
@@ -61,62 +72,48 @@ async fn route(req: &Request, url: &Url, env: &Env, base: &str) -> Reply {
         Method::Get | Method::Head => {}
         _ => return Err(Problem::method_not_allowed().into()),
     }
+    let api = Api::new(D1Backend::new(env.d1("DB")?, base), base)?
+        .id("source-coop-catalog-search")
+        .description("Search the Source Cooperative metadata catalog as STAC Collections.");
     match url.path().trim_end_matches('/') {
-        "" => json(api::landing(base), "application/json"),
-        "/api" => json(api::openapi(base), "application/vnd.oai.openapi+json;version=3.0"),
-        "/conformance" => json(api::conformance(), "application/json"),
-        "/collection-queryables" => json(api::queryables(base), "application/schema+json"),
-        "/collections" => collections(url, env, base).await,
+        "" => json(&api.root().await?, "application/json"),
+        "/api" => json_str(docs::openapi(base), "application/vnd.oai.openapi+json;version=3.0"),
+        "/api.html" => {
+            let mut r = Response::empty()?.with_status(302);
+            r.headers_mut().set("location", "https://github.com/alukach/catalog-search#readme")?;
+            Ok(r)
+        }
+        "/conformance" => json(&api.conformance(), "application/json"),
+        "/collection-queryables" => json(&api.collection_queryables(), "application/schema+json"),
+        "/collections" => collections(url, &api).await,
         p => match p.strip_prefix("/collections/") {
-            Some(id) => collection(&decode(id), env, base).await,
+            Some(id) => collection(&decode(id), &api).await,
             None => Err(Problem::not_found(format!("no resource at {p}")).into()),
         },
     }
 }
 
-async fn collections(url: &Url, env: &Env, base: &str) -> Reply {
-    let pairs: Vec<(String, String)> = url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
-    let q = search::build(&Params::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()))))?;
-
-    let db = env.d1("DB")?;
-    let rows = prepare(&db, &q.rows_sql, &q.rows_binds)?;
-    let count = prepare(&db, &q.count_sql, &q.count_binds)?;
-    // One round trip for both.
-    let mut results = db.batch(vec![rows, count]).await?.into_iter();
-    let (Some(rows), Some(count)) = (results.next(), results.next()) else {
-        console_error!("D1 returned fewer results than statements");
-        return Err(Problem::internal().into());
-    };
-    let docs: Vec<String> = rows.results::<DocRow>()?.into_iter().map(|r| r.doc).collect();
-    let matched = count.results::<CountRow>()?.first().map_or(0.0, |c| c.n) as u64;
-
-    json(api::collections_body(&docs, base, &pairs, q.offset, q.limit, matched), "application/json")
+async fn collections<B: Backend>(url: &Url, api: &Api<B>) -> Reply {
+    let search = serde_urlencoded::from_str::<GetCollectionSearch>(url.query().unwrap_or(""))
+        .map_err(|e| e.to_string())
+        .and_then(|get| CollectionSearch::try_from(get).map_err(|e| e.to_string()))
+        .and_then(|s| s.valid().map_err(|e| e.to_string()))
+        .map_err(|e| Problem::bad(format!("invalid query: {e}")))?;
+    json(&api.collection_search(search).await?, "application/json")
 }
 
-async fn collection(id: &str, env: &Env, base: &str) -> Reply {
-    let db = env.d1("DB")?;
-    let stmt = prepare(&db, "SELECT doc FROM collections WHERE id = ?", &[Bind::Text(id.to_owned())])?;
-    match stmt.first::<DocRow>(None).await? {
-        Some(r) => json(api::collection_body(&r.doc, base), "application/json"),
+async fn collection<B: Backend>(id: &str, api: &Api<B>) -> Reply {
+    match api.collection(id).await? {
+        Some(c) => json(&c, "application/json"),
         None => Err(Problem::not_found(format!("no collection `{id}`")).into()),
     }
 }
 
-fn prepare(db: &D1Database, sql: &str, binds: &[Bind]) -> Result<D1PreparedStatement> {
-    // JS numbers are doubles: integers beyond i32 go as Real, which SQLite compares exactly up
-    // to 2^53, far past any size or count here.
-    let vals: Vec<D1Type> = binds
-        .iter()
-        .map(|b| match b {
-            Bind::Text(s) => D1Type::Text(s),
-            Bind::Real(r) => D1Type::Real(*r),
-            Bind::Int(i) => i32::try_from(*i).map_or(D1Type::Real(*i as f64), D1Type::Integer),
-        })
-        .collect();
-    db.prepare(sql).bind_refs(&vals)
+fn json<T: serde::Serialize>(body: &T, content_type: &str) -> Reply {
+    json_str(serde_json::to_string(body)?, content_type)
 }
 
-fn json(body: String, content_type: &str) -> Reply {
+fn json_str(body: String, content_type: &str) -> Reply {
     let mut r = Response::ok(body)?;
     let h = r.headers_mut();
     h.set("content-type", content_type)?;
