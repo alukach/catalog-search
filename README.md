@@ -2,7 +2,13 @@
 
 [![api-validation](https://github.com/alukach/catalog-search/actions/workflows/smoke.yml/badge.svg)](https://github.com/alukach/catalog-search/actions/workflows/smoke.yml)
 
-A prototype that indexes the [Source Cooperative metadata catalog](https://github.com/source-cooperative/metadata-catalog) into Cloudflare D1 and serves it as a STAC API with Collection Search. Filters are CQL2, parsed by [`cql2`](https://crates.io/crates/cql2) (cql2-rs). Demo: https://catalog-search.alukach.workers.dev
+This project indexes the [Source Cooperative metadata catalog](https://github.com/source-cooperative/metadata-catalog) into Cloudflare D1. It serves the index as a STAC API with Collection Search. Demo: https://catalog-search.alukach.workers.dev
+
+## How it works
+
+The system has two paths. The write path builds the index. The read path answers requests.
+
+**Write path.** This path runs once a day.
 
 ```mermaid
 flowchart TB
@@ -10,17 +16,41 @@ flowchart TB
     B -->|"writes SQL: schema, rows, keywords, bboxes, FTS"| C[out/load.sql]
     C -->|"replaces the index"| D["wrangler d1 execute"]
     D -->|"loads into"| E[(D1)]
-    E -->|"rows + count, one batched query"| F[worker]
-    F -->|"JSON response"| G["GET /collections?bbox=…&q=…&filter=…"]
 ```
+
+**Read path.** This path runs for each request.
+
+```mermaid
+flowchart TB
+    C["client: GET /collections?q=…&bbox=…&filter=…"] --> W[worker]
+    W -->|"creates for each request"| A["stac-server Api"]
+    A -->|"collection_search"| B[D1Backend]
+    B -->|"search parameters"| S["catalog-core: SQL builder"]
+    S -->|"SQL and bound values"| B
+    B -->|"rows and count, one batch"| D[(D1)]
+    B -->|"page of collections"| A
+    A -->|"adds links and paging"| W
+    W -->|"JSON response"| C
+```
+
+The worker does these steps for each request:
+
+1. The worker reads the query string into `CollectionSearch` parameters. A bad value gives a 400 response.
+2. `stac-server` calls `D1Backend::collection_search`.
+3. `catalog-core` converts the parameters and the CQL2 filter into one SQL query. Every value is a bound parameter.
+4. D1 runs the rows query and the count query in one batch.
+5. `D1Backend` parses each stored document into a STAC Collection and adds the paging cursors.
+6. `stac-server` adds the `self`, `next` and `prev` links. The worker sends the JSON.
+
+`stac-server` comes from [rustac](https://github.com/stac-utils/rustac). This project uses a fork that adds Collection Search. Refer to [docs/rustac-upstreaming.md](docs/rustac-upstreaming.md) for the changes and the reason for each one.
 
 | crate | runs as | does |
 |---|---|---|
-| `crates/core` | native + wasm | schema, catalog entry → rows, search parameters and CQL2 → SQL, STAC response shapes |
+| `crates/core` | native + wasm | schema, catalog entry → rows, search parameters and CQL2 → SQL, queryables |
 | `crates/indexer` | native CLI | `catalog.jsonl` → one SQL file that replaces the index |
-| `crates/worker` | wasm (Workers) | HTTP in, D1 out; no decisions of its own |
+| `crates/worker` | wasm (Workers) | HTTP routing, and `D1Backend`, which implements the `stac-server` backend trait over D1 |
 
-The indexer and the worker share `core`, so the code that writes the index is the code that reads it.
+The indexer and the worker share `core`. The code that writes the index is the code that reads it.
 
 ## Run it
 
@@ -33,7 +63,7 @@ curl -L -o catalog.jsonl https://github.com/source-cooperative/metadata-catalog/
 npm run index        # catalog.jsonl -> out/load.sql
 npm run db:migrate   # local D1
 npm run db:load
-npm run dev          # http://127.0.0.1:8787   (first run builds the wasm; installs worker-build 0.9 into .tools/)
+npm run dev          # http://127.0.0.1:8787   (first run fetches the rustac fork, builds the wasm, installs worker-build 0.9 into .tools/)
 
 npm test             # 32 tests against a real SQLite
 npm run e2e          # 21 checks of the running API against jq over the raw catalog
@@ -71,6 +101,8 @@ Run by hand against a real account (alukach, 2026-11-21): migrate, load, `wrangl
 |---|---|
 | `GET /` | STAC landing page |
 | `GET /conformance` | conformance classes (only what is implemented and tested) |
+| `GET /api` | OpenAPI definition (paths only) |
+| `GET /api.html` | redirects to this README |
 | `GET /collections` | Collection Search |
 | `GET /collections/{account}/{product}` | one collection (`%2F` works too) |
 | `GET /collection-queryables` | JSON Schema of what a filter can name |
@@ -145,14 +177,15 @@ erDiagram
 
 - **D1 holds three indexes beside the document.** FTS5 for text; an R\*Tree for bbox; a keyword table, because neither SQLite nor D1's metadata filters can match inside an array.
 - **One R\*Tree row per bbox.** A collection can carry several, and `id` must be unique, so the owning collection rides in an auxiliary column (`+cid`). A box with west > east crosses the antimeridian and is stored as two.
-- **The stored document is the response.** `collections_body` splices stored JSON together and swaps `{{BASE}}` for the request origin, rather than parsing and re-serialising every page.
+- **The stored document is parsed on each request.** `D1Backend` replaces `{{BASE}}` with the request origin and parses the document into a `stac::Collection`. `stac-server` then sets the links. The previous worker spliced the stored JSON and did not parse it. Local timing was 3–5 ms for 10 collections and about 12 ms for 100. Nobody has compared this with the old path or measured it on remote D1.
+- **`Api::root` does not list collections.** `D1Backend::collections()` returns an empty list, because a child link for each collection is too large for this catalog.
 - **Bindings, never splicing.** Every value in a filter is a bound parameter, in the order its `?` appears. D1 allows 100 per query, so a larger filter is refused with a 400 instead of failing in D1.
 - **`LIKE` is `GLOB`.** CQL2's `LIKE` is case-sensitive and SQLite's isn't.
 - **What gets indexed.** Public, enabled entries with a STAC body (484 → 481 here; 321 `seed`/`unregistered` inventory-only entries are skipped). Heavy optional parts (`summaries`, `assets`) are dropped from a document over 40 KB because D1 rejects a statement over 100 KB; one entry has a 790 KB `summaries`.
 
 ### Rust, not TypeScript
 
-`cql2` is native Rust, so Rust gets it with no wrapper, and the indexer shares its code with the worker. Rust is not why it's fast: the request is dominated by the D1 round trip (one, since rows and count go in a batch), and a TypeScript worker would spend about the same. The wasm is 1.0 MB, 363 KB gzipped, well inside Workers' limits. Locally a query takes ~4–5 ms (miniflare). Deployed, p50 was about 110 ms from a laptop to the remote D1, which includes the network round trip and is not a server-side figure.
+`cql2` is native Rust, so Rust gets it with no wrapper, and the indexer shares its code with the worker. Rust is not why it's fast: the request is dominated by the D1 round trip (one, since rows and count go in a batch), and a TypeScript worker would spend about the same. The wasm was 1.0 MB (363 KB gzipped) before the worker adopted `stac-server`. The adoption added about 0.26 MB raw and 90 KB gzipped (measured with `cargo build --release`). Both sizes are well inside Workers' limits. Locally a query takes ~4–5 ms (miniflare). Deployed, p50 was about 110 ms from a laptop to the remote D1, which includes the network round trip and is not a server-side figure.
 
 ## What was checked
 
