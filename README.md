@@ -46,7 +46,7 @@ The worker does these steps for each request:
 
 | crate | runs as | does |
 |---|---|---|
-| `crates/core` | native + wasm | schema, catalog entry → rows, search parameters and CQL2 → SQL, queryables, OpenAPI definition |
+| `crates/core` | native + wasm | schema, catalog entry → rows, search parameters and CQL2 → SQL, queryables, OpenAPI definition. `cql2` writes the SQL for comparisons; this crate writes it for the spatial, temporal and keyword operators |
 | `crates/indexer` | native CLI | `catalog.jsonl` → one SQL file that replaces the index |
 | `crates/worker` | wasm (Workers) | HTTP routing, and `D1Backend`, which implements the `stac-server` backend trait over D1 |
 
@@ -182,7 +182,7 @@ erDiagram
 - **The stored document is parsed on each request.** `D1Backend` replaces `{{BASE}}` with the request origin and parses the document into a `stac::Collection`. `stac-server` then sets the links. The previous worker spliced the stored JSON and did not parse it. Measured against the deployed old worker on the same D1, the difference was inside the network noise (100 collections: 0.25–0.27 s against 0.22–0.57 s from a laptop).
 - **`Api::root` does not list collections.** `D1Backend::collections()` returns an empty list, because a child link for each collection is too large for this catalog.
 - **Bindings, never splicing.** Every value in a filter is a bound parameter, in the order its `?` appears. D1 allows 100 per query, so a larger filter is refused with a 400 instead of failing in D1.
-- **`LIKE` is `GLOB`.** CQL2's `LIKE` is case-sensitive and SQLite's isn't.
+- **`cql2` writes the SQL for the generic operators.** The crate has a SQLite dialect (`to_sqlite_with`). It handles comparisons, `BETWEEN`, `IN`, `LIKE`, `IS NULL` and `CASEI`, and it returns each value as a bound parameter. `LIKE` becomes `GLOB`, because CQL2's `LIKE` is case-sensitive and SQLite's is not. `catalog-core` maps each property to its column. It writes the SQL for the operators that depend on this schema: spatial (R\*Tree), temporal (the `dt_start` and `dt_end` columns) and array (the keyword table).
 - **What gets indexed.** Public, enabled entries with a STAC body (484 → 481 here; 321 `seed`/`unregistered` inventory-only entries are skipped). Heavy optional parts (`summaries`, `assets`) are dropped from a document over 40 KB because D1 rejects a statement over 100 KB; one entry has a 790 KB `summaries`.
 
 ### Rust, not TypeScript
@@ -192,7 +192,9 @@ erDiagram
 ## What was checked
 
 - 16 of the 33 tests run on a real SQLite (FTS5 and R\*Tree included), loaded from `fixtures/sample.jsonl`, a slice of the real catalog. bbox, datetime, keyword and temporal results are compared with brute force in Rust; scalar filters are compared with cql2's own evaluator, so the translator and cql2 can't drift apart unnoticed.
-- `npm run e2e` runs the live Worker against `jq` over the raw `catalog.jsonl`. All 21 agree, including a world-sized bbox and one across the antimeridian.
+- `npm run e2e` runs the live Worker against `jq` over the raw `catalog.jsonl`. All 21 agree, including a world-sized bbox and one across the antimeridian. The same 21 checks pass against the deployed `catalog-search-rustac` worker that uses the cql2 SQLite dialect (version `33085448`).
+- `stac-api-validator` reports no errors against that worker. It reports one warning for the stac-check recommendations about `summaries` and link titles.
+- The cql2 dialect has its own tests in cql2-rs. 144 queries of its shared operator corpus select the same rows in SQLite as expected. 11 are refused (spatial, `ACCENTI`, `^`). 4 differ, because a date column compared with a `TIMESTAMP` literal does not match as text.
 
 Both found real bugs in the first draft: an R\*Tree `id` can't repeat, and boxes with a hair of latitude overshoot (`-90.0000051`) had been dropped, hiding five global datasets from every bbox query.
 

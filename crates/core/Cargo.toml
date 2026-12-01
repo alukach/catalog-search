@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
-cql2 = "0.6.1"
+cql2 = { git = "https://github.com/alukach/cql2-rs", branch = "feat/sqlite-dialect" }
 serde_json.workspace = true
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 

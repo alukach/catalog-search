@@ -121,3 +121,28 @@ Against the fork's `collection-search/server`, locally and on the deployed proto
 (https://catalog-search-rustac.alukach.workers.dev): `scripts/e2e.sh` (21 checks against jq over the
 raw catalog) passes, and `stac-api-validator` (core, collections) reports no errors. The wasm grew by
 0.26 MB raw, 90 KB gzipped.
+
+## Changes to cql2-rs
+
+`catalog-core` also depends on a change to [cql2-rs](https://github.com/developmentseed/cql2-rs).
+The branch is `feat/sqlite-dialect` on [`alukach/cql2-rs`](https://github.com/alukach/cql2-rs),
+on upstream `main` (v0.6.1). It is not yet a PR. `crates/core/Cargo.toml` depends on the branch,
+and `Cargo.lock` pins commit `fff38ed`. Move the pin only with `cargo update -p "git+https://github.com/alukach/cql2-rs?branch=feat%2Fsqlite-dialect#cql2@0.6.1"`, because `stac` also depends on the crates.io `cql2`, so `-p cql2` is ambiguous.
+
+What: `ToSqliteSql::to_sqlite` and `to_sqlite_with`, in `src/sqlite.rs`. They return a `SqliteQuery`
+(`sql` with `?` placeholders, and `params`). A column resolver maps each property to SQL and can
+refuse it. Each rewrite starts from the AST that `ToSqlAst` builds, as `ToDuckSQL` does.
+
+Why: `catalog-core` had about 100 lines that turned comparisons, `LIKE`, `BETWEEN`, `IN` and `IS NULL`
+into SQLite. Nothing in them is specific to this catalog.
+
+Decisions a reviewer may ask about:
+
+- Timestamps are UTC text, because SQLite has no timestamp type. A fraction of a second rounds to the whole second that keeps the comparison true, and an equality with a fraction is an error. A date column
+  compared with a `TIMESTAMP` literal gives wrong answers. The module documents this.
+- `^` is refused, because SQLite builds do not all have math functions. `%` is written with `CAST`,
+  because SQLite's `%` is integer-only.
+- Spatial functions are refused. A caller that has a spatial index writes that SQL itself, as this
+  catalog does.
+- The test runs the shared operator corpus on a real SQLite: 144 queries match, 11 are refused, and
+  4 differ for the date reason above.

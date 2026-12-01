@@ -6,12 +6,12 @@
 //! and a `datetime` interval. Anything outside that is a 400 naming the part, not a silent
 //! mismatch.
 
-use cql2::Expr;
+use cql2::{Expr, SqliteColumn, SqliteValue, ToSqliteSql};
 use serde_json::Value;
 
 use crate::{
     bbox::{self, BBox},
-    ts::{bound, exact, Edge},
+    ts::{bound, Edge},
     Problem, Result,
 };
 
@@ -20,6 +20,16 @@ pub enum Bind {
     Text(String),
     Int(i64),
     Real(f64),
+}
+
+impl From<SqliteValue> for Bind {
+    fn from(v: SqliteValue) -> Bind {
+        match v {
+            SqliteValue::Integer(i) => Bind::Int(i),
+            SqliteValue::Real(r) => Bind::Real(r),
+            SqliteValue::Text(t) => Bind::Text(t),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,51 +104,7 @@ pub fn to_sql(e: &Expr, b: &mut Vec<Bind>) -> Result<String> {
             arity(op, args, 1)?;
             Ok(format!("(NOT {})", to_sql(&args[0], b)?))
         }
-        "=" | "<>" | "<" | "<=" | ">" | ">=" => {
-            arity(op, args, 2)?;
-            let (lk, rk) = (peek(&args[0]), peek(&args[1]));
-            let l = scalar(&args[0], b, rk)?;
-            let r = scalar(&args[1], b, lk)?;
-            Ok(format!("({l} {op} {r})"))
-        }
-        "like" => {
-            arity(op, args, 2)?;
-            let fold = matches!(&*args[0], Expr::Operation { op, .. } if op == "casei");
-            let l = scalar(&args[0], b, None)?;
-            let pat = match &*args[1] {
-                Expr::Operation { op, args } if op == "casei" && args.len() == 1 => literal(&args[0])?,
-                other => literal(other)?,
-            };
-            let pat = if fold { pat.to_lowercase() } else { pat.to_owned() };
-            // CQL2 LIKE is case-sensitive; SQLite's LIKE is not, but GLOB is.
-            b.push(Bind::Text(like_to_glob(&pat)));
-            Ok(format!("({l} GLOB ?)"))
-        }
-        "between" => {
-            arity(op, args, 3)?;
-            let k = peek(&args[0]);
-            let v = scalar(&args[0], b, None)?;
-            let lo = scalar(&args[1], b, k)?;
-            let hi = scalar(&args[2], b, k)?;
-            Ok(format!("({v} BETWEEN {lo} AND {hi})"))
-        }
-        "in" => {
-            arity(op, args, 2)?;
-            let Expr::Array(items) = &*args[1] else {
-                return Err(Problem::bad("`in` needs a list of values"));
-            };
-            if items.is_empty() {
-                return Ok("0".into());
-            }
-            let k = peek(&args[0]);
-            let v = scalar(&args[0], b, None)?;
-            let ph = items.iter().map(|i| scalar(i, b, k)).collect::<Result<Vec<_>>>()?;
-            Ok(format!("({v} IN ({}))", ph.join(", ")))
-        }
-        "isnull" => {
-            arity(op, args, 1)?;
-            Ok(format!("({} IS NULL)", scalar(&args[0], b, None)?))
-        }
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "like" | "between" | "in" | "isnull" => leaf(e, b),
         "s_intersects" | "s_disjoint" => spatial(op, args, b),
         "t_intersects" | "t_disjoint" | "t_before" | "t_after" | "t_during" => temporal(op, args, b),
         "a_contains" | "a_containedby" | "a_equals" | "a_overlaps" => array(op, args, b),
@@ -146,10 +112,25 @@ pub fn to_sql(e: &Expr, b: &mut Vec<Bind>) -> Result<String> {
     }
 }
 
-fn peek(e: &Expr) -> Option<Kind> {
-    match e {
-        Expr::Property { property } => queryable(property).map(|q| q.0),
-        _ => None,
+/// A comparison, `LIKE`, `BETWEEN`, `IN` or `IS NULL`: cql2 renders it, with each property mapped
+/// to its column by `column`.
+fn leaf(e: &Expr, b: &mut Vec<Bind>) -> Result<String> {
+    let q = e.to_sqlite_with(&column).map_err(|e| Problem::bad(e.to_string()))?;
+    b.extend(q.params.into_iter().map(Bind::from));
+    Ok(format!("({})", q.sql))
+}
+
+#[allow(clippy::result_large_err)] // the error type is the trait's
+fn column(name: &str) -> std::result::Result<SqliteColumn, cql2::Error> {
+    match queryable(name) {
+        Some((Kind::Time, col)) => Ok(SqliteColumn::timestamp(col)),
+        Some((Kind::Text | Kind::Num | Kind::Bool, col)) => Ok(SqliteColumn::new(col)),
+        Some(_) => Err(cql2::Error::Sqlite(format!(
+            "`{name}` can't be compared like this; it takes a spatial, temporal or array function"
+        ))),
+        None => Err(cql2::Error::Sqlite(format!(
+            "`{name}` is not queryable; see /collection-queryables for the properties that are"
+        ))),
     }
 }
 
@@ -158,80 +139,6 @@ fn literal(e: &Expr) -> Result<&str> {
         Expr::Literal(s) => Ok(s),
         _ => Err(Problem::bad("expected a string literal")),
     }
-}
-
-fn num_bind(f: f64) -> Bind {
-    if f.fract() == 0.0 && f.abs() < 9.0e15 {
-        Bind::Int(f as i64)
-    } else {
-        Bind::Real(f)
-    }
-}
-
-/// A column or a bound value, as SQL.
-fn scalar(e: &Expr, b: &mut Vec<Bind>, hint: Option<Kind>) -> Result<String> {
-    let text = |b: &mut Vec<Bind>, s: String| {
-        b.push(Bind::Text(s));
-        Ok("?".to_owned())
-    };
-    match e {
-        Expr::Property { property } => match queryable(property) {
-            Some((Kind::Text | Kind::Num | Kind::Bool | Kind::Time, col)) => Ok(col.to_owned()),
-            Some(_) => Err(Problem::bad(format!(
-                "`{property}` can't be compared like this; it takes a spatial, temporal or array function"
-            ))),
-            None => Err(Problem::bad(format!(
-                "`{property}` is not queryable; see /collection-queryables for the properties that are"
-            ))),
-        },
-        // Compared with a timestamp column, a string is read as a time.
-        Expr::Literal(s) if hint == Some(Kind::Time) => text(b, exact(s, Edge::Start)?),
-        Expr::Literal(s) => text(b, s.clone()),
-        Expr::Float(f) => {
-            b.push(num_bind(*f));
-            Ok("?".into())
-        }
-        Expr::Bool(v) => {
-            b.push(Bind::Int(*v as i64));
-            Ok("?".into())
-        }
-        Expr::Timestamp { timestamp: t } | Expr::Date { date: t } => text(b, exact(literal(t)?, Edge::Start)?),
-        Expr::Operation { op, args } if op == "casei" => {
-            arity(op, args, 1)?;
-            Ok(format!("lower({})", scalar(&args[0], b, hint)?))
-        }
-        Expr::Operation { op, .. } if op == "accenti" => Err(unsupported("ACCENTI")),
-        _ => Err(unsupported("this kind of operand")),
-    }
-}
-
-/// CQL2 `LIKE` pattern (`%`, `_`, `\` to escape) to a GLOB pattern.
-fn like_to_glob(p: &str) -> String {
-    let mut out = String::new();
-    let mut it = p.chars();
-    while let Some(c) = it.next() {
-        let lit = match c {
-            '%' => {
-                out.push('*');
-                continue;
-            }
-            '_' => {
-                out.push('?');
-                continue;
-            }
-            '\\' => it.next().unwrap_or('\\'),
-            c => c,
-        };
-        match lit {
-            '*' | '?' | '[' => {
-                out.push('[');
-                out.push(lit);
-                out.push(']');
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 // ---- spatial ----------------------------------------------------------------------------------
@@ -514,14 +421,6 @@ fn array(op: &str, args: &[Box<Expr>], b: &mut Vec<Bind>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn like_becomes_glob() {
-        assert_eq!(like_to_glob("fo%"), "fo*");
-        assert_eq!(like_to_glob("a_c"), "a?c");
-        assert_eq!(like_to_glob(r"100\%"), "100%");
-        assert_eq!(like_to_glob("a*b?[c"), "a[*]b[?][[]c");
-    }
 
     #[test]
     fn every_queryable_has_a_kind() {
