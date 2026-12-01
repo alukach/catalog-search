@@ -46,7 +46,7 @@ The worker does these steps for each request:
 
 | crate | runs as | does |
 |---|---|---|
-| `crates/core` | native + wasm | schema, catalog entry → rows, search parameters and CQL2 → SQL, queryables |
+| `crates/core` | native + wasm | schema, catalog entry → rows, search parameters and CQL2 → SQL, queryables, OpenAPI definition |
 | `crates/indexer` | native CLI | `catalog.jsonl` → one SQL file that replaces the index |
 | `crates/worker` | wasm (Workers) | HTTP routing, and `D1Backend`, which implements the `stac-server` backend trait over D1 |
 
@@ -65,7 +65,7 @@ npm run db:migrate   # local D1
 npm run db:load
 npm run dev          # http://127.0.0.1:8787   (first run fetches the rustac fork, builds the wasm, installs worker-build 0.9 into .tools/)
 
-npm test             # 32 tests against a real SQLite
+npm test             # 33 tests; 16 of them run against a real SQLite
 npm run e2e          # 21 checks of the running API against jq over the raw catalog
 ```
 
@@ -191,7 +191,7 @@ erDiagram
 
 ## What was checked
 
-- 32 tests on a real SQLite (FTS5 and R\*Tree included), loaded from `fixtures/sample.jsonl`, a slice of the real catalog. bbox, datetime, keyword and temporal results are compared with brute force in Rust; scalar filters are compared with cql2's own evaluator, so the translator and cql2 can't drift apart unnoticed.
+- 16 of the 33 tests run on a real SQLite (FTS5 and R\*Tree included), loaded from `fixtures/sample.jsonl`, a slice of the real catalog. bbox, datetime, keyword and temporal results are compared with brute force in Rust; scalar filters are compared with cql2's own evaluator, so the translator and cql2 can't drift apart unnoticed.
 - `npm run e2e` runs the live Worker against `jq` over the raw `catalog.jsonl`. All 21 agree, including a world-sized bbox and one across the antimeridian.
 
 Both found real bugs in the first draft: an R\*Tree `id` can't repeat, and boxes with a hair of latitude overshoot (`-90.0000051`) had been dropped, hiding five global datasets from every bbox query.

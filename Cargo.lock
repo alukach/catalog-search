@@ -181,7 +181,6 @@ version = "0.1.0"
 dependencies = [
  "cql2",
  "jiff",
- "percent-encoding",
  "rusqlite",
  "serde_json",
 ]
