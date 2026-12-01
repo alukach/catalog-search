@@ -89,7 +89,7 @@ Put the `database_id` it prints into `crates/worker/wrangler.toml`, replacing th
 | Build command | `npm run build` |
 | Deploy command | `npx wrangler deploy` |
 
-`npm run build` installs `worker-build` 0.9 into `.tools/` and builds the wasm. It is the same command `wrangler dev` runs locally. Workers Builds doesn't read `[build]` in `wrangler.toml`, which is why it is set in the dashboard too.
+`npm run build` installs `worker-build` 0.9 into `.tools/` and builds the wasm. It compiles `worker-build` itself without optimisation, to shorten the first install. The worker is built with the release profile in `Cargo.toml` (`opt-level = "s"`, LTO). It is the same command `wrangler dev` runs locally. Workers Builds doesn't read `[build]` in `wrangler.toml`, which is why it is set in the dashboard too.
 
 **3. Let GitHub load the data.** Add repository secrets `CLOUDFLARE_API_TOKEN` (an API token with *D1: Edit*) and `CLOUDFLARE_ACCOUNT_ID`, then run the **load index** workflow once (Actions → load index → Run workflow). After that it runs daily, applying migrations and replacing the index from the catalog's latest release. Until the secrets exist it skips itself with a notice instead of failing. The `ci` workflow runs `cargo fmt --check`, the tests, clippy and a wasm build on every push and pull request; `.githooks/pre-commit` runs the format and clippy checks locally (`npm install` enables it, or `git config core.hooksPath .githooks`).
 
