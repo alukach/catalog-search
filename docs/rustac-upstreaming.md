@@ -24,9 +24,20 @@ PR without re-deriving its reason.
 
 | # | Branch | Commit | Upstream |
 |---|--------|--------|----------|
-| 1 | `collection-search/types` | `d5274d3` | not opened |
-| 2 | `collection-search/server` (on 1) | `a842234` | not opened |
-| 3 | `collection-search/memory-backend` (on 2) | `8f67c8e` | not opened |
+| 1 | `collection-search/types` | `15699ea` | [#1191](https://github.com/stac-utils/rustac/pull/1191) (units 1 to 3) |
+| 2 | `collection-search/server` (on 1) | `bff7953` | #1191 |
+| 3 | `collection-search/memory-backend` (on 2) | `d4f7fa1` | #1191 |
+| 4 | `collection-search/out-of-tree-backends` (on 3) | `42dc65d` | not proposed |
+
+The worker pins unit 4. Unit 4 adds `Error::Backend`, which a backend outside `stac-server` needs.
+The review of #1191 removed it from unit 2 because nothing in the crate uses it.
+
+## Cuts after the review of #1191
+
+- Removed `filter_crs` from `CollectionSearch`. No backend reads it.
+- Removed `Api::collection_queryables`. The worker calls `api.backend.collection_queryables()`.
+- Removed the 501 mapping for `Error::Unsupported`. The route never calls an unsupported backend.
+- `MemoryBackend` serializes each collection once, and `sort` returns a new `Vec`.
 
 ## Review of `collection-search/server` (2026-12-01)
 
@@ -117,7 +128,7 @@ tests for 2 can only show that nothing happens.
 
 ## Evidence
 
-Against the fork's `collection-search/server`, locally and on the deployed prototype
+Against the fork's `collection-search/out-of-tree-backends`, locally and on the deployed prototype
 (https://catalog-search-rustac.alukach.workers.dev): `scripts/e2e.sh` (21 checks against jq over the
 raw catalog) passes, and `stac-api-validator` (core, collections) reports no errors. The wasm grew by
 0.26 MB raw, 90 KB gzipped.

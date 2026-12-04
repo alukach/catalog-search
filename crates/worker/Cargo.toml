@@ -17,8 +17,8 @@ percent-encoding.workspace = true
 
 # ponytail: a branch of the rustac fork until collection search is upstream; Cargo.lock pins
 # the commit. Branch stack: collection-search/types -> /server -> /memory-backend.
-stac = { git = "https://github.com/alukach/rustac", branch = "collection-search/server", features = ["async"] }
-stac-server = { git = "https://github.com/alukach/rustac", branch = "collection-search/server" }
+stac = { git = "https://github.com/alukach/rustac", branch = "collection-search/out-of-tree-backends", features = ["async"] }
+stac-server = { git = "https://github.com/alukach/rustac", branch = "collection-search/out-of-tree-backends" }
 
 # cql2 -> jsonschema -> ahash -> getrandom 0.3 needs its wasm backend; the matching
 # `--cfg getrandom_backend="wasm_js"` is in .cargo/config.toml.

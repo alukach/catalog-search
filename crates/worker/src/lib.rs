@@ -84,7 +84,7 @@ async fn route(req: &Request, url: &Url, env: &Env, base: &str) -> Reply {
             Ok(r)
         }
         "/conformance" => json(&api.conformance(), "application/json"),
-        "/collection-queryables" => json(&api.collection_queryables(), "application/schema+json"),
+        "/collection-queryables" => json(&api.backend.collection_queryables(), "application/schema+json"),
         "/collections" => collections(url, &api).await,
         p => match p.strip_prefix("/collections/") {
             Some(id) => collection(&decode(id), &api).await,
